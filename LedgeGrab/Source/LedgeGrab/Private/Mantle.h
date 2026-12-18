@@ -5,8 +5,7 @@
 
 namespace LedgeGrab
 {
-// Distances in cm. Keep the rescue window short enough that falling past
-// another floor or walking off a roof cannot start a second climb.
+// Distances in cm. The original jump window only applies to jumps from the ground.
 constexpr double MinRise = 10.0;
 // Stock jump speed 750 cm/s and gravity 1176 cm/s² put a 4 m wall
 // about 161 cm above the feet at the apex. Allow for frame timing.
@@ -42,6 +41,17 @@ struct FJumpWindow
         return Armed && vz <= 0;
     }
 };
+
+enum class EGrabTrigger { None, Jump, Airborne };
+
+// Called only while falling or in a supported flight mode. A regular jump
+// must reach its apex first. Powered flight can approach a lip from below.
+inline EGrabTrigger SelectGrab(bool jumpReady, bool flying, double vz, bool steering, bool airborneEnabled)
+{
+    if (jumpReady && !flying) return EGrabTrigger::Jump;
+    if (airborneEnabled && steering && (flying || vz <= 0)) return EGrabTrigger::Airborne;
+    return EGrabTrigger::None;
+}
 
 inline bool Reachable(double rise, double gap, double faceZ, double facing)
 {

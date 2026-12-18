@@ -2,6 +2,7 @@
 param(
     [switch]$RenderOffscreen,
     [switch]$VerifySettings,
+    [switch]$Coop,
     [string]$GameRoot,
     [string]$EngineRoot = "$PSScriptRoot/../.work/CSS",
     [string]$LoaderArchive = "$PSScriptRoot/../.work/SML-Windows.zip"
@@ -63,16 +64,71 @@ try {
             throw "Smoke tests failed. See $LogPath"
         }
     }
+    if ($Coop) {
+        # Start two isolated game processes with a private UDP port and no online services.
+        $socket = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]::Loopback, 0))
+        $port = $socket.Client.LocalEndPoint.Port
+        $socket.Dispose()
+        $flags = $flags.Replace('-LedgeGrabTest', "-MULTIHOME=127.0.0.1 -LedgeGrabPort=$port")
+        $processes = @()
+        try {
+            foreach ($side in 'Host','Guest') {
+                $profilePath = New-Item "$base/$side" -ItemType Directory
+                $logPath = "$work/coop-$side.log"
+                if (Test-Path -LiteralPath $logPath) { Remove-Item -LiteralPath $logPath }
+                $argsLine = "$flags -LedgeGrab$side -UserDir=`"$profilePath`" -abslog=`"$logPath`""
+                if ($side -eq 'Host') { $argsLine += " -Port=$port" }
+                $processes += Start-Process "$bin/FactoryGameSteam-Win64-Shipping.exe" -WorkingDirectory $bin -WindowStyle Hidden -PassThru -ArgumentList $argsLine
+                if ($side -eq 'Host') {
+                    $deadline = [datetime]::UtcNow.AddSeconds(90)
+                    while (!(Test-Path -LiteralPath $logPath) -or !(Select-String -Path $logPath -Pattern 'Loopback listen 1' -Quiet -ErrorAction SilentlyContinue)) {
+                        if ($processes[0].HasExited -or [datetime]::UtcNow -gt $deadline) { throw "Host did not start. See $logPath" }
+                        Start-Sleep -Milliseconds 500
+                    }
+                }
+            }
+            $deadline = [datetime]::UtcNow.AddSeconds(90)
+            do {
+                Start-Sleep -Milliseconds 500
+                $ok = (Select-String -Path "$work/coop-Host.log" -Pattern 'Coop PASS' -Quiet) -and
+                      (Select-String -Path "$work/coop-Guest.log" -Pattern 'Coop PASS' -Quiet)
+                if ($ok) {
+                    $locations = foreach ($side in 'Host','Guest') {
+                        $report = Get-Content -LiteralPath "$work/coop-$side.log"
+                        if (!($report -match 'Guest options synchronized')) { throw "$side did not receive settings." }
+                        ($report -match 'Coop PASS at ' | Select-Object -First 1) -replace '^.*Coop PASS at ', ''
+                    }
+                    if (!$locations[0] -or $locations[0] -ne $locations[1]) { throw "Host and guest disagree on landing." }
+                    Write-Output "Loopback host and guest landed at $($locations[0])."
+                    return
+                }
+            } while ([datetime]::UtcNow -lt $deadline -and !($processes | Where-Object HasExited))
+            throw "Check $work/coop-Host.log and coop-Guest.log"
+        } finally {
+            foreach ($process in $processes) {
+                if (!$process.HasExited) { Stop-Process -InputObject $process }
+                $process.WaitForExit()
+            }
+        }
+    }
     $first = $flags
     if ($VerifySettings) { $first += ' -LedgeGrabSaveOff' }
     Invoke-LedgeGrabTestRun $first $log 'Smoke complete, 0 failures'
     if ($VerifySettings) {
         # Start a second process using just the temporary profile from this run.
-        Invoke-LedgeGrabTestRun "$flags -LedgeGrabReload" "$work/smoke-settings.log" 'Reload complete, 0 failures'
+        Invoke-LedgeGrabTestRun "$flags -LedgeGrabReload -language=pl" "$work/smoke-settings.log" 'Reload complete, 0 failures'
     }
 } finally {
     $resolved = (Resolve-Path -LiteralPath $base).Path
     if ((Split-Path $resolved -Parent) -eq $work -and (Split-Path $resolved -Leaf) -match '^Test-[a-f0-9]{8}$') {
-        Remove-Item -LiteralPath $resolved -Recurse -Force
+        for ($attempt = 0; $attempt -lt 20; $attempt++) {
+            try {
+                Remove-Item -LiteralPath $resolved -Recurse -Force
+                break
+            } catch {
+                if ($attempt -eq 19 -or !(Test-Path -LiteralPath $resolved)) { throw }
+                Start-Sleep -Seconds 1
+            }
+        }
     }
 }

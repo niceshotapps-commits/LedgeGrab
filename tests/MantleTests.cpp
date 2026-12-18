@@ -28,6 +28,21 @@ int main()
     assert(!jump.Update(false, true, true, 400, .016));
     assert(!jump.Update(false, true, true, -20, 1.7));
 
+    // The extra option never changes a regular jump or cuts off its ascent.
+    for (bool enabled : {false, true})
+    {
+        assert(SelectGrab(true, false, -250, false, enabled) == EGrabTrigger::Jump);
+        assert(SelectGrab(true, false, -250, true, enabled) == EGrabTrigger::Jump);
+        assert(SelectGrab(false, false, 300, true, enabled) == EGrabTrigger::None);
+        assert(SelectGrab(false, true, 0, false, enabled) == EGrabTrigger::None);
+        assert(SelectGrab(false, false, -4200, false, enabled) == EGrabTrigger::None);
+        const auto expected = enabled ? EGrabTrigger::Airborne : EGrabTrigger::None;
+        assert(SelectGrab(false, false, -4200, true, enabled) == expected);
+        assert(SelectGrab(false, true, 550, true, enabled) == expected);
+        assert(SelectGrab(false, true, 0, true, enabled) == expected);
+        assert(SelectGrab(true, true, -70, true, enabled) == expected);
+    }
+
     assert(Reachable(MinRise, 0, 0, 1));
     assert(Reachable(MaxRise, MaxGap, 0, .65));
     assert(!Reachable(MinRise - .01, 10, 0, 1));
@@ -62,5 +77,5 @@ int main()
         }
         assert(path.Lift(t) == 1 && path.Across(t) == 1);
     }
-    std::puts("Jump, reach and 10000 randomized pull-up trajectories passed.");
+    std::puts("Jump, flight, fall, reach and 10000 randomized pull-up trajectories passed.");
 }

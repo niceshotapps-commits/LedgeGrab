@@ -1,6 +1,13 @@
 // Only copied into the isolated -SmokeTest build, never into the release DLL.
 #define LEDGE_GRAB_SMOKE 1
 #include "Engine/Engine.h"
+#include "Engine/DataTable.h"
+#include "Algo/Find.h"
+#include "Internationalization/Culture.h"
+#include "Internationalization/Internationalization.h"
+#include "Internationalization/TextLocalizationManager.h"
+#include "UObject/TextProperty.h"
+#include "SettingText.h"
 #include "Engine/AssetManager.h"
 #include "GameFramework/GameUserSettings.h"
 #include "Blueprint/UserWidget.h"
@@ -38,33 +45,59 @@ static void RunLedgeSmoke(const FActorsInitializedParams& Params)
     auto* Interface = FindObject<UClass>(nullptr, TEXT("/Script/FactoryGame.FGOptionInterface"));
     auto* Item = UAssetManager::Get().GetPrimaryAssetObject(
         FPrimaryAssetId(TEXT("FGUserSetting"), TEXT("US_LedgeGrab")));
+    auto* AirItem = UAssetManager::Get().GetPrimaryAssetObject(
+        FPrimaryAssetId(TEXT("FGUserSetting"), TEXT("US_LedgeGrabAirborne")));
     auto OptionEvent = [&](FName Method, void* Args = nullptr)
     {
         if (Interface && Manager && Manager->GetClass()->ImplementsInterface(Interface))
             if (auto* Fn = Interface->FindFunctionByName(Method)) Manager->ProcessEvent(Fn, Args);
     };
     struct FBoolOption { FString Name = TEXT("LedgeGrab.Enabled"); bool Value = false; };
-    auto Checked = [&]()
+    const TCHAR* AirKey = TEXT("LedgeGrab.Airborne");
+    auto Checked = [&](const TCHAR* Key = TEXT("LedgeGrab.Enabled"))
     {
         FBoolOption Args;
+        Args.Name = Key;
         OptionEvent(TEXT("GetBoolUIDisplayValue"), &Args);
         return Args.Value;
     };
 
-    auto ApplyEnabled = [&](bool Value)
+    auto ApplyOption = [&](const TCHAR* Key, bool Value)
     {
-        FBoolOption Change;
-        Change.Value = Value;
+        FBoolOption Change{Key, Value};
         OptionEvent(TEXT("SetBoolOptionValue"), &Change);
         OptionEvent(TEXT("ApplyChanges"));
-        return Checked() == Value && IsEnabled() == Value;
+        return Checked(Key) == Value;
+    };
+    auto ApplyEnabled = [&](bool Value)
+    {
+        return ApplyOption(TEXT("LedgeGrab.Enabled"), Value) && IsEnabled() == Value;
+    };
+    auto ApplyAir = [&](bool Value)
+    {
+        return ApplyOption(AirKey, Value) && IsAirGrabEnabled() == Value;
     };
 
+    auto Read = [](UObject* Option, FName Name)
+    {
+        auto* Field = FindFProperty<FTextProperty>(Option->GetClass(), Name);
+        return Field ? Field->GetPropertyValue_InContainer(Option) : FText::GetEmpty();
+    };
     const bool Reload = FParse::Param(FCommandLine::Get(), TEXT("LedgeGrabReload"));
     if (Reload)
     {
+        // The script relaunches in Polish to catch labels that only update
+        // after changing languages in an already running game.
+        const auto* Polish = Algo::FindBy(Translations, FString(TEXT("pl")),
+            [](const FSettingText& Row) { return FString(Row.Culture); });
+        Expect(Polish && Item && AirItem && Read(Item, TEXT("DisplayName")).ToString() == Polish->MainLabel
+            && Read(Item, TEXT("ToolTip")).ToString() == Polish->MainHint
+            && Read(AirItem, TEXT("DisplayName")).ToString() == Polish->AirLabel
+            && Read(AirItem, TEXT("ToolTip")).ToString() == Polish->AirHint, TEXT("Polish names and tooltips at startup"));
         Expect(Item && !Checked() && !IsEnabled(), TEXT("disabled option survives a game restart"));
-        Expect(ApplyEnabled(true), TEXT("Gameplay option can re-enable after a restart"));
+        Expect(AirItem && !Checked(AirKey) && !IsAirGrabEnabled(), TEXT("disabled airborne option survives restart"));
+        Expect(ApplyEnabled(true) && !IsAirGrabEnabled(), TEXT("master setting preserves the airborne preference"));
+        Expect(ApplyAir(true) && IsEnabled(), TEXT("airborne grabs can be re-enabled independently"));
         UE_LOG(LogLedgeGrab, Display, TEXT("Reload complete, %d failures"), Failures);
         GLog->Flush();
         FPlatformMisc::RequestExit(true);
@@ -72,34 +105,89 @@ static void RunLedgeSmoke(const FActorsInitializedParams& Params)
     }
     Expect(Item && IsEnabled() && Checked(), TEXT("Ledge Grab defaults to enabled in Options"));
 
+    Expect(AirItem && Checked(AirKey) && IsAirGrabEnabled(), TEXT("airborne grabs default to enabled"));
+
     // Ask the native menu to build the actual settings rows in the test world.
-    auto FindRow = [&]() -> UUserWidget*
+    auto CheckRows = [&]() -> bool
     {
         auto* Settings = FindObject<UClass>(nullptr, TEXT("/Script/FactoryGame.FGOptionsSettings"));
         auto* Prop = Settings ? FindFProperty<FSoftClassProperty>(Settings, TEXT("mOptionRowWidgetClass")) : nullptr;
         auto* Fn = Interface ? Interface->FindFunctionByName(TEXT("GetCategorizedSettingWidgets")) : nullptr;
-        if (!Item || !Prop || !Fn) return nullptr;
+        if (!Item || !AirItem || !Prop || !Fn) return false;
         auto* RowClass = Cast<UClass>(Prop->GetPropertyValue_InContainer(Settings->GetDefaultObject()).LoadSynchronous());
         auto* OwnerWidget = RowClass ? CreateWidget<UUserWidget>(&World, RowClass) : nullptr;
         auto* WorldArg = FindFProperty<FObjectPropertyBase>(Fn, TEXT("worldContext"));
         auto* OwnerArg = FindFProperty<FObjectPropertyBase>(Fn, TEXT("owningWidget"));
-        if (!OwnerWidget || !WorldArg || !OwnerArg) return nullptr;
+        if (!OwnerWidget || !WorldArg || !OwnerArg) return false;
         FStructOnScope Scope(Fn);
         auto* Buffer = Scope.GetStructMemory();
         WorldArg->SetObjectPropertyValue_InContainer(Buffer, &World);
         OwnerArg->SetObjectPropertyValue_InContainer(Buffer, OwnerWidget);
         Manager->ProcessEvent(Fn, Buffer);
-        UUserWidget* Found = nullptr;
+        int MainCount = 0, AirCount = 0;
         for (TObjectIterator<UUserWidget> Row; Row; ++Row)
         {
-            if (!Row->IsA(RowClass) || ObjectField(**Row, TEXT("mUserSetting")) != Item) continue;
-            if (Found) return nullptr;
-            Found = *Row;
+            if (!Row->IsA(RowClass) || !ObjectField(**Row, TEXT("mValueControllerWidget"))) continue;
+            auto* Setting = ObjectField(**Row, TEXT("mUserSetting"));
+            if (Setting == Item) ++MainCount;
+            if (Setting == AirItem) ++AirCount;
         }
-        return Found;
+        return MainCount == 1 && AirCount == 1;
     };
-    auto* Row = FindRow();
-    Expect(Row && ObjectField(*Row, TEXT("mValueControllerWidget")), TEXT("one native option row with a value control"));
+    Expect(CheckRows(), TEXT("one native row for each of the two Gameplay checkboxes"));
+    // Retain copies like a widget does. A language switch must update all
+    // four texts without recreating the settings or changing their values.
+    if (Item && AirItem)
+    {
+        Expect(ApplyAir(false), TEXT("keep a non-default preference during language changes"));
+        const FText MainLabel = Read(Item, TEXT("DisplayName")), MainHint = Read(Item, TEXT("ToolTip"));
+        const FText AirLabel = Read(AirItem, TEXT("DisplayName")), AirHint = Read(AirItem, TEXT("ToolTip"));
+        auto& I18n = FInternationalization::Get();
+        const FString Original = I18n.GetCurrentLanguage()->GetName();
+        auto CheckLanguage = [&](const TCHAR* Code, const FSettingText& Expected)
+        {
+            const bool Changed = I18n.SetCurrentLanguage(Code);
+            FTextLocalizationManager::Get().WaitForAsyncTasks();
+            const bool Match = MainLabel.ToString() == Expected.MainLabel && MainHint.ToString() == Expected.MainHint
+                && AirLabel.ToString() == Expected.AirLabel && AirHint.ToString() == Expected.AirHint;
+            if (!Match) UE_LOG(LogLedgeGrab, Display, TEXT("Resolved %s to %s / %s"), Code, *MainLabel.ToString(), *AirLabel.ToString());
+            Expect(Changed && Match && Checked() && !Checked(AirKey) && IsEnabled() && !IsAirGrabEnabled(),
+                   *FString::Printf(TEXT("labels, tooltips and preferences for %s"), Code));
+        };
+        TSet<FName> Covered;
+        for (const auto& Row : Translations)
+        {
+            CheckLanguage(Row.Culture, Row);
+            Covered.Add(Row.Culture);
+        }
+        for (const auto* Code : {TEXT("en-US"), TEXT("en-AU"), TEXT("en-CA"), TEXT("en-GB")})
+        {
+            CheckLanguage(Code, English);
+            Covered.Add(Code);
+        }
+        CheckLanguage(TEXT("is-IS"), English);
+        I18n.SetCurrentLanguage(Original);
+        FTextLocalizationManager::Get().WaitForAsyncTasks();
+
+        Expect(ApplyAir(true), TEXT("restore the airborne option after language changes"));
+        auto* Languages = LoadObject<UDataTable>(nullptr,
+            TEXT("/Game/Localization/DT_OptionsMenuLanguages.DT_OptionsMenuLanguages"));
+        bool Complete = Languages && Covered.Num() == UE_ARRAY_COUNT(Translations) + 4;
+        if (Languages)
+        {
+            for (const FName Code : Languages->GetRowNames())
+            {
+                if (Code == TEXT("io")) continue; // Localization debug view.
+                if (Covered.Remove(Code) == 0) Complete = false;
+            }
+        }
+        Expect(Complete && Covered.IsEmpty(), TEXT("all non-debug languages in the game's menu are covered once"));
+    }
+    FBoolOption AirOff{AirKey, false};
+    OptionEvent(TEXT("SetBoolOptionValue"), &AirOff);
+    Expect(!Checked(AirKey) && IsAirGrabEnabled() && Checked(), TEXT("airborne checkbox waits for Apply"));
+    OptionEvent(TEXT("RevertUnsavedChanges"));
+    Expect(Checked(AirKey) && IsAirGrabEnabled(), TEXT("cancel restores airborne checkbox"));
     FBoolOption Off;
     OptionEvent(TEXT("SetBoolOptionValue"), &Off);
     Expect(!Checked() && IsEnabled(), TEXT("pending checkbox leaves gameplay active"));
@@ -321,7 +409,7 @@ static void RunLedgeSmoke(const FActorsInitializedParams& Params)
                     Field->ContainerPtrToValuePtr<void>(Test), Value);
                 return true;
             };
-            auto JumpAt = [&](FVector Start, bool Walking, double Speed = 0, float Step = 1.f / 30.f)
+            auto JumpAt = [&](FVector Start, bool Walking, double Speed = 0, float Step = 1.f / 30.f, double LaunchZ = 0)
             {
                 Climber.Reset();
                 Test->SetActorLocation(Start);
@@ -332,6 +420,7 @@ static void RunLedgeSmoke(const FActorsInitializedParams& Params)
                 Test->CheckJumpInput(.016f);
                 Test->StopJumping();
                 Move->Velocity.X = Speed;
+                if (LaunchZ > 0) Move->Velocity.Z = LaunchZ;
                 Climber.Tick(Test, .016);
                 // Use the game's falling physics, including collision response.
                 Move->bRunPhysicsWithNoController = true;
@@ -356,6 +445,256 @@ static void RunLedgeSmoke(const FActorsInitializedParams& Params)
             Expect(Move->IsFalling() && !IsEnabled(), TEXT("disabling in Options releases an active pull-up"));
             Expect(ApplyEnabled(true), TEXT("restore the option for remaining checks"));
             Climber.Reset();
+            // Exercise the new trigger against the same foundation used for
+            // real jumps above, without fabricating a preceding jump.
+            auto Steer = [&](FVector Direction, double Delta = .016)
+            {
+                Test->AddMovementInput(Direction, 1, true);
+                Test->ConsumeMovementInputVector();
+                Climber.Tick(Test, Delta);
+            };
+            auto AirStart = [&](EMovementMode Mode, double VZ)
+            {
+                Climber.Reset();
+                Test->SetActorLocation(Origin);
+                Test->ConsumeMovementInputVector();
+                Move->SetMovementMode(Mode);
+                Test->JumpCurrentCount = 0;
+                Move->Velocity = FVector(0, 0, VZ);
+            };
+            Expect(ApplyAir(false) && IsEnabled(), TEXT("jump-only setting keeps main option enabled"));
+            AirStart(MOVE_Falling, -350);
+            Steer(Forward);
+            Expect(Move->IsFalling(), TEXT("jump-only mode ignores a drop"));
+            AirStart(MOVE_Flying, 0);
+            Steer(Forward);
+            Expect(Move->IsFlying() && Move->IsComponentTickEnabled(), TEXT("jump-only mode ignores flight"));
+            JumpAt(Origin, true);
+            Expect(Move->MovementMode == MOVE_None, TEXT("jump-only mode still catches normal jumps"));
+            Expect(ApplyAir(true), TEXT("restore airborne grabs"));
+            for (int FPS : {30, 60, 120})
+            {
+                AirStart(MOVE_Falling, 0);
+                Test->SetActorLocation(Origin + FVector(0, 0, 3200));
+                const float Step = 1.f / FPS;
+                int Frames = 0;
+                double Speed = 0;
+                while (Move->IsFalling() && Frames < 4 * FPS)
+                {
+                    Move->StartNewPhysics(Step, 0);
+                    Speed = -Move->Velocity.Z;
+                    Steer(Forward, Step);
+                    ++Frames;
+                }
+                const bool Caught = Move->MovementMode == MOVE_None;
+                Climber.Tick(Test, 1.0);
+                Expect(Caught && Frames * Step > 1.65 && Speed > MaxDropSpeed && Move->IsFalling()
+                    && Test->GetActorLocation().Equals(FoundationLedge.End, .5),
+                    *FString::Printf(TEXT("long drop at %d FPS, %.2f s and %.1f m/s"), FPS, Frames * Step, Speed / 100));
+            }
+            AirStart(MOVE_Falling, -3000);
+            Steer(FVector::ZeroVector);
+            Steer(-Forward);
+            Expect(Move->IsFalling(), TEXT("no idle or backward catch during a fall"));
+            Steer(Forward);
+            Expect(Move->MovementMode == MOVE_None && Move->Velocity.IsNearlyZero(),
+                   TEXT("a fast fall can catch a ledge without jumping"));
+            Move->bWantsToCrouch = true;
+            Climber.Tick(Test, .016);
+            Move->bWantsToCrouch = false;
+            Steer(Forward);
+            Expect(Move->IsFalling(), TEXT("cancelling and holding forward does not immediately recatch"));
+            Steer(FVector::ZeroVector);
+            Steer(Forward);
+            Expect(Move->MovementMode == MOVE_None, TEXT("renewed input allows a second attempt"));
+            Expect(ApplyAir(false), TEXT("turn off during an airborne grab"));
+            Climber.Tick(Test, .016);
+            Expect(Move->IsFalling(), TEXT("disabling airborne grabs releases a falling catch"));
+            Expect(ApplyAir(true), TEXT("enable before flight checks"));
+            AirStart(MOVE_Flying, 300);
+            Steer(FVector::ZeroVector);
+            Expect(Move->IsComponentTickEnabled(), TEXT("idle flight leaves movement alone"));
+            Steer(Forward);
+            Expect(Move->IsFlying() && !Move->IsComponentTickEnabled(), TEXT("rising flight catches without exiting fly mode"));
+            Climber.Tick(Test, 1.0);
+            Expect(Move->IsFlying() && Move->IsComponentTickEnabled() &&
+                   Test->GetActorLocation().Equals(FoundationLedge.End, .5),
+                   TEXT("flight resumes over the landing after a pull-up"));
+            AirStart(MOVE_Flying, 0);
+            Steer(Forward);
+            Expect(ApplyEnabled(false), TEXT("disable master during flight"));
+            Climber.Tick(Test, .016);
+            Expect(Move->IsFlying() && Move->IsComponentTickEnabled(), TEXT("master switch releases paused flight"));
+            Steer(Forward);
+            Expect(Move->IsComponentTickEnabled(), TEXT("master switch blocks new flight grabs"));
+            Expect(ApplyEnabled(true), TEXT("restore master after flight test"));
+            AirStart(MOVE_Flying, 0);
+            Steer(Forward);
+            Move->SetMovementMode(MOVE_Falling);
+            Climber.Tick(Test, .016);
+            Expect(Move->IsFalling() && Move->IsComponentTickEnabled(), TEXT("losing flight restores physics without forcing flight"));
+            AirStart(MOVE_Flying, 0);
+            Steer(Forward);
+            Climber.Reset();
+            Expect(Move->IsComponentTickEnabled(), TEXT("owner reset releases paused movement"));
+
+            // Simulate the modes on an unpossessed Pioneer without running
+            // equipment-specific physics that requires an equipped owner.
+            auto* Modes = FindObject<UEnum>(nullptr, TEXT("/Script/FactoryGame.ECustomMovementMode"));
+            Expect(Modes != nullptr, TEXT("custom movement enum available"));
+            if (Modes)
+            {
+                AirStart(MOVE_Falling, 0);
+                Move->MovementMode = MOVE_Custom;
+                for (const TCHAR* Name : {TEXT("CMM_Hover"), TEXT("CMM_HoverSlowFall"), TEXT("CMM_Parachute"),
+                                          TEXT("CMM_Ladder"), TEXT("CMM_PipeHyper"), TEXT("CMM_Zipline"),
+                                          TEXT("CMM_Cinematic"), TEXT("CMM_ModularMovement")})
+                {
+                    const int64 Mode = Modes->GetValueByNameString(Name);
+                    const bool Allowed = FString(Name).StartsWith(TEXT("CMM_Hover")) || FString(Name) == TEXT("CMM_Parachute");
+                    Move->CustomMovementMode = static_cast<uint8>(Mode);
+                    Test->SetActorLocation(Origin);
+                    Steer(Forward);
+                    Expect(Mode != INDEX_NONE && Move->IsComponentTickEnabled() != Allowed,
+                           *FString::Printf(TEXT("correct grab behavior for %s"), Name));
+                    Climber.Tick(Test, 1.0);
+                    Expect(Move->MovementMode == MOVE_Custom && Move->CustomMovementMode == Mode &&
+                        Move->IsComponentTickEnabled() && Test->GetActorLocation().Equals(Allowed ? FoundationLedge.End : Origin, .5),
+                        *FString::Printf(TEXT("movement preserved for %s"), Name));
+                    Climber.Reset();
+                }
+                Move->CustomMovementMode = 0;
+                Move->MovementMode = MOVE_Falling;
+            }
+
+            // Supply a jetpack with the actual reflected thrust flag.
+            auto* JetClass = FindObject<UClass>(nullptr, TEXT("/Script/FactoryGame.FGJetPack"));
+            auto* JetField = FindFProperty<FObjectPropertyBase>(Move->GetClass(), TEXT("mCachedJetPack"));
+            auto* Thrust = JetClass ? FindFProperty<FBoolProperty>(JetClass, TEXT("mIsThrusting")) : nullptr;
+            auto* Jet = JetClass ? World.SpawnActor<AActor>(JetClass, Origin + FVector(0, 900, 0), FRotator::ZeroRotator, Spawn) : nullptr;
+            Expect(Jet && JetField && Thrust, TEXT("jetpack and thrust flag available"));
+            if (Jet && JetField && Thrust)
+            {
+                AirStart(MOVE_Falling, 350);
+                Steer(Forward);
+                Expect(Move->IsFalling(), TEXT("unpowered ascent does not latch early"));
+                JetField->SetObjectPropertyValue_InContainer(Move, Jet);
+                Thrust->SetPropertyValue_InContainer(Jet, true);
+                Expect(ApplyAir(false), TEXT("jump-only jetpack test"));
+                Steer(Forward);
+                Expect(IsThrusting(*Move) && Move->IsFalling(), TEXT("jump-only mode ignores jetpack thrust"));
+                Expect(ApplyAir(true), TEXT("enabled jetpack test"));
+                Steer(Forward);
+                Expect(Move->MovementMode == MOVE_None, TEXT("jetpack ascent can catch a ledge"));
+                Climber.Tick(Test, 1.0);
+                Expect(Move->IsFalling() && Test->GetActorLocation().Equals(FoundationLedge.End, .5),
+                    TEXT("jetpack pull-up clears the edge"));
+                JetField->SetObjectPropertyValue_InContainer(Move, nullptr);
+                Jet->Destroy();
+            }
+            Climber.Reset();
+            // Exercise the server and owning-client handlers separately. No local
+            // input vector is available for a networked player on the host.
+            auto* Accel = FindFProperty<FStructProperty>(Move->GetClass(), TEXT("Acceleration"));
+            auto* Calls = FindObject<UClass>(nullptr, TEXT("/Script/SML.SMLRemoteCallObject"));
+            auto* ControllerClass = FindObject<UClass>(nullptr, TEXT("/Script/FactoryGame.FGPlayerController"));
+            Expect(ControllerClass && ControllerClass->FindFunctionByName(TEXT("GetRemoteCallObjectOfClass"))
+                && Calls && Calls->FindFunctionByName(TEXT("GetClientModVersion")) &&
+                !ULedgeGrabLink::CompatibleVersion(*Calls->GetDefaultObject()), TEXT("missing guest mod fails closed"));
+            Expect(Accel != nullptr, TEXT("remote movement acceleration property"));
+            if (Accel)
+            {
+                auto* Link = NewObject<ULedgeGrabLink>(Test);
+                Link->RegisterComponent();
+                auto RemoteTick = [&](double Delta = .016) { Climber.Tick(Test, Delta, nullptr, Link); };
+                AirStart(MOVE_Falling, -350);
+                auto& Input = *Accel->ContainerPtrToValuePtr<FVector>(Move);
+                Input = Forward * 1000;
+                RemoteTick();
+                Expect(Move->IsFalling(), TEXT("guest without options stays under normal control"));
+                Link->ServerOptions_Implementation(true, false);
+                RemoteTick();
+                Expect(Move->IsFalling(), TEXT("host respects guest jump-only setting"));
+                Link->ServerOptions_Implementation(true, true);
+                Input = -Forward * 1000;
+                RemoteTick();
+                Expect(Move->IsFalling(), TEXT("guest steering away skips the ledge"));
+                Input = Forward * 1000;
+                RemoteTick();
+                Expect(Move->MovementMode == MOVE_None, TEXT("guest forward acceleration starts server pull-up"));
+                Link->ServerLetGo_Implementation(0);
+                RemoteTick();
+                Expect(Move->MovementMode == MOVE_None, TEXT("late cancellation cannot interrupt a new grab"));
+                Link->ServerLetGo_Implementation(1);
+                RemoteTick();
+                Expect(Move->IsFalling(), TEXT("matching guest cancellation releases server movement lock"));
+                AirStart(MOVE_Flying, 0);
+                Input = Forward * 1000;
+                RemoteTick();
+                Expect(!Move->IsComponentTickEnabled(), TEXT("server pauses guest flight"));
+                Link->ServerOptions_Implementation(false, true);
+                RemoteTick();
+                Expect(Move->IsFlying() && Move->IsComponentTickEnabled(), TEXT("guest can disable during flight"));
+                Link->ServerOptions_Implementation(true, true);
+                AirStart(MOVE_Falling, -350);
+                Input = Forward * 1000;
+                RemoteTick();
+                RemoteTick(1);
+                Expect(Move->IsFalling() && Test->GetActorLocation().Equals(FoundationLedge.End, .5),
+                    TEXT("server confirms guest landing on foundation"));
+                Input = FVector::ZeroVector;
+                Climber.Reset();
+                Link->DestroyComponent();
+            }
+            auto* Local = World.SpawnActor<APlayerController>();
+            Expect(Local && Local->IsLocalController(), TEXT("local playback controller"));
+            if (Local)
+            {
+                auto* Link = NewObject<ULedgeGrabLink>(Local);
+                Link->RegisterComponent();
+                Local->SetPawn(Test);
+                Link->Enabled = true;
+                auto StartPlayback = [&]()
+                {
+                    Link->ClientPull_Implementation(Test, 7, FoundationLedge.Start, FoundationLedge.Catch,
+                        FoundationLedge.Crest, FoundationLedge.End, FoundationLedge.Lip, FoundationLedge.Inward);
+                    Link->TickOwner(Test, .2, true, true);
+                };
+                StartPlayback();
+                Expect(!Move->IsComponentTickEnabled() && Test->GetActorLocation().Equals(FoundationLedge.Position(.2), .5),
+                    TEXT("guest plays the server path"));
+                Link->ClientFinish_Implementation(Test, 6, Origin);
+                Expect(!Move->IsComponentTickEnabled(), TEXT("stale finish ignored"));
+                Link->ClientFinish_Implementation(Test, 7, FoundationLedge.End);
+                Expect(Move->IsComponentTickEnabled() && Test->GetActorLocation().Equals(FoundationLedge.End, .5),
+                    TEXT("guest returns to normal control at server position"));
+                StartPlayback();
+                Link->TickOwner(Test, 2, true, true);
+                Expect(Move->IsComponentTickEnabled(), TEXT("playback timeout restores guest movement"));
+                StartPlayback();
+                Local->SetPawn(nullptr);
+                Link->TickOwner(nullptr, .016, true, true);
+                Expect(Move->IsComponentTickEnabled(), TEXT("changing pawn restores guest movement"));
+                Local->SetPawn(Test);
+                StartPlayback();
+                Link->DestroyComponent();
+                Expect(Move->IsComponentTickEnabled(), TEXT("disconnect during guest pull-up restores movement"));
+                Local->SetPawn(nullptr);
+                Local->Destroy();
+            }
+            // Reproduce the airborne part of a slide-jump with the game's
+            // sprint speed, boost and vertical launch. Arrive on descent.
+            auto Scalar = [&](const TCHAR* Name)
+            {
+                const auto* Field = FindFProperty<FFloatProperty>(Move->GetClass(), Name);
+                return Field ? Field->GetPropertyValue_InContainer(Move) : 0.f;
+            };
+            const double Sprint = Scalar(TEXT("mMaxSprintSpeed"));
+            const double Boost = FMath::Min(Sprint * Scalar(TEXT("mBoostJumpVelocityMultiplier")),
+                                          double(Scalar(TEXT("mBoostJumpVelocityLimit"))));
+            const double JumpZ = Move->JumpZVelocity * Scalar(TEXT("mBoostJumpZMultiplier"));
+            Expect(Boost > Sprint && Sprint > 0 && JumpZ > 0, TEXT("slide-jump settings available"));
+            const double Arrival = JumpZ / -Move->GetGravityZ() + .10;
             const TCHAR* WallPaths[] = {
                 TEXT("/Game/FactoryGame/Buildable/Building/Wall/FicsitWallSet/SM_WallSet_Orange_8x4.SM_WallSet_Orange_8x4"),
                 TEXT("/Game/FactoryGame/Buildable/Building/Wall/ConcreteWallSet/SM_WallSet_Concrete_8x4.SM_WallSet_Concrete_8x4")
@@ -445,6 +784,20 @@ static void RunLedgeSmoke(const FActorsInitializedParams& Params)
                            TEXT("game finds a walkable floor on top of wall"));
                     Climber.Reset();
                 }
+                auto* Runway = Box(Ground - Origin + FVector(-600,0,-20), {700,400,20});
+                for (int FPS : {30, 60, 120})
+                {
+                    JumpAt(Start - Forward * (Boost * Arrival) + FVector::UpVector * 2, true, Boost, 1.f / FPS, JumpZ);
+                    const bool Caught = Move->MovementMode == MOVE_None;
+                    for (int Frame = 0; Frame < FPS; Frame++) Climber.Tick(Test, 1. / FPS);
+                    for (int Frame = 0; Frame < FPS / 2; Frame++) Move->StartNewPhysics(1.f / FPS, 0);
+                    Expect(Caught && Move->IsMovingOnGround() && Move->CurrentFloor.IsWalkableFloor()
+                           && Move->CurrentFloor.HitResult.GetComponent() == Surface
+                           && FMath::Abs(Test->GetActorLocation().X - Ground.X - Depth / 2) < 1,
+                           *FString::Printf(TEXT("slide-jump landing on %s at %d FPS"), *Wall->GetName(), FPS));
+                    Climber.Reset();
+                }
+                Runway->SetCollisionEnabled(ECollisionEnabled::NoCollision);
                 Surface->SetCollisionEnabled(ECollisionEnabled::NoCollision);
             }
             // Load the shipped collision geometry in isolation. From each side
@@ -598,25 +951,12 @@ static void RunLedgeSmoke(const FActorsInitializedParams& Params)
                            TEXT("outside approach lands at center of console strip"));
                 }
 
-                // Reproduce the airborne part of a slide-jump with the game's
-                // sprint speed, boost and vertical launch. Arrive on descent.
-                auto Scalar = [&](const TCHAR* Name)
-                {
-                    const auto* Field = FindFProperty<FFloatProperty>(Move->GetClass(), Name);
-                    return Field ? Field->GetPropertyValue_InContainer(Move) : 0.f;
-                };
-                const double Sprint = Scalar(TEXT("mMaxSprintSpeed"));
-                const double Boost = FMath::Min(Sprint * Scalar(TEXT("mBoostJumpVelocityMultiplier")),
-                                              double(Scalar(TEXT("mBoostJumpVelocityLimit"))));
-                const double JumpZ = Move->JumpZVelocity * Scalar(TEXT("mBoostJumpZMultiplier"));
-                Expect(Boost > Sprint && Sprint > 0 && JumpZ > 0, TEXT("slide-jump settings available"));
-                const double Arrival = JumpZ / -Move->GetGravityZ() + .10;
                 for (double Speed : {Sprint, Boost})
                 {
                     for (int FPS : {30, 60, 120})
                     {
                         const FVector Start(Contact - Speed * Arrival, Ground.Y, Ground.Z + Half);
-                        JumpAt(Start, true, Speed, 1.f / FPS);
+                        JumpAt(Start, true, Speed, 1.f / FPS, Speed == Boost ? JumpZ : 0);
                         const bool Caught = Move->MovementMode == MOVE_None;
                         for (int Frame = 0; Frame < FPS; Frame++) Climber.Tick(Test, 1. / FPS);
                         for (int Frame = 0; Frame < FPS / 2; Frame++) Move->StartNewPhysics(1.f / FPS, 0);
@@ -636,7 +976,13 @@ static void RunLedgeSmoke(const FActorsInitializedParams& Params)
     }
     if (FParse::Param(FCommandLine::Get(), TEXT("LedgeGrabSaveOff")))
     {
-        Expect(ApplyEnabled(false), TEXT("disable option before restart"));
+        // Match a player editing both checkboxes and pressing Apply once.
+        FBoolOption MasterOff;
+        OptionEvent(TEXT("SetBoolOptionValue"), &MasterOff);
+        OptionEvent(TEXT("SetBoolOptionValue"), &AirOff);
+        OptionEvent(TEXT("ApplyChanges"));
+        Expect(!Checked() && !IsEnabled(), TEXT("disable option before restart"));
+        Expect(!Checked(AirKey) && !IsAirGrabEnabled(), TEXT("disable airborne grabs before restart"));
         Manager->SaveSettings();
     }
     UE_LOG(LogLedgeGrab, Display, TEXT("Smoke complete, %d failures"), Failures);
