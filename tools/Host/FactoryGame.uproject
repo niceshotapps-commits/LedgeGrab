@@ -1,0 +1,10 @@
+{
+    "FileVersion": 3,
+    "DisableEnginePluginsByDefault": true,
+    "Modules": [
+        { "Name": "FactoryGame", "Type": "Runtime" }
+    ],
+    "Plugins": [
+        { "Name": "LedgeGrab", "Enabled": true }
+    ]
+}

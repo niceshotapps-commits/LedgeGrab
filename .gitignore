@@ -1,0 +1,14 @@
+/.work/
+/dist/
+/LedgeGrab/Binaries/
+/LedgeGrab/Intermediate/
+/LedgeGrab/Saved/
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+*.pdb
+*.log
+.env
+.env.*

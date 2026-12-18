@@ -1,0 +1,20 @@
+{
+    "FileVersion": 3,
+    "Version": 6,
+    "VersionName": "0.4.1",
+    "SemVersion": "0.4.1",
+    "GameVersion": ">=520140",
+    "FriendlyName": "Ledge Grab",
+    "Description": "Keep moving toward a ledge when a jump falls short to catch it and pull yourself up.",
+    "Category": "Movement",
+    "CreatedBy": "Ledge Grab contributors",
+    "CanContainContent": false,
+    "RequiredOnRemote": false,
+    "IsBetaVersion": true,
+    "Modules": [
+        { "Name": "LedgeGrab", "Type": "Runtime", "LoadingPhase": "PostDefault" }
+    ],
+    "Plugins": [
+        { "Name": "SML", "Enabled": true, "SemVersion": "^3.12.1" }
+    ]
+}
